@@ -6,7 +6,7 @@ import { enqueueOutboxRow } from './sync/entity-registry';
 import { isLikelyOnline } from './sync/connectivity';
 import { toRemoteCustomerType, toRemoteSalesChannel, toRemoteStatus } from './remote-client-mapping';
 import { rowToClient, type LocalClientRow } from './local-client-mapper';
-import { checkCompanyNameDuplicate, DuplicateCompanyNameError } from './client-duplicate-check';
+import { assertCompanyNameAvailable } from './client-duplicate-check';
 import { verifyAccountActive, AccountSuspendedError } from './app-lock/account-status';
 import { resolveClientInfoUpdate, type ExistingClientInfoRow } from './client-info-update';
 import type { SalesChannel, Client } from '../types';
@@ -25,6 +25,8 @@ export {
   checkLocalDuplicate,
   checkCompanyNameDuplicate,
   DuplicateCompanyNameError,
+  DuplicateCheckUnavailableError,
+  getCompanyDirectoryRefreshedAt,
   type DuplicateCheckResult,
 } from './client-duplicate-check';
 
@@ -40,10 +42,10 @@ export interface CreateClientInput {
  * Local-first client creation (ADR-001/002/004): dup-check, then one SQLite
  * transaction for the `clients` insert + its `outbox` row (so a crash
  * between the two can never strand a client without a queued push), then a
- * best-effort immediate sync. Throws `DuplicateCompanyNameError` if a
- * confirmed duplicate is found — 'unknown' (offline, live check failed) is
- * allowed through, same as before, since the server unique constraint
- * (Migration 014) is the final authority at sync time either way.
+ * best-effort immediate sync. Throws `DuplicateCompanyNameError` on a
+ * confirmed duplicate, or `DuplicateCheckUnavailableError` when the live
+ * check couldn't run and the offline directory is stale (see
+ * `assertCompanyNameAvailable`).
  */
 export async function createClient(input: CreateClientInput): Promise<string> {
   // Batch 5 Slice 2 (ADR-051) trigger point 2: fail-open on 'active'/
@@ -55,10 +57,7 @@ export async function createClient(input: CreateClientInput): Promise<string> {
 
   const companyName = input.companyName.trim();
   const city = input.city.trim();
-  const dupResult = await checkCompanyNameDuplicate(companyName, city);
-  if (dupResult === 'duplicate') {
-    throw new DuplicateCompanyNameError(companyName);
-  }
+  await assertCompanyNameAvailable(companyName, city);
 
   const db = await getDb();
   const id = uuidv4();

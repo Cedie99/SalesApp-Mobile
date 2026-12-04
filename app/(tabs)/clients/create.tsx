@@ -1,11 +1,20 @@
-import { useEffect, useState } from 'react';
-import { Alert, ScrollView } from 'react-native';
+import { useEffect, useState, type ReactNode } from 'react';
+import { Alert, Pressable, ScrollView } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { ClipboardList, Info, Lightbulb } from 'lucide-react-native';
 import { Spinner, Text, XStack, YStack } from 'tamagui';
 import { useSession } from '../../../lib/session-store';
-import { checkCompanyNameDuplicate, checkLocalDuplicate, createClient, DuplicateCompanyNameError } from '../../../lib/client-service';
+import {
+  checkCompanyNameDuplicate,
+  checkLocalDuplicate,
+  checkSimilarCompanyWarnings,
+  createClient,
+  DuplicateCheckUnavailableError,
+  DuplicateCompanyNameError,
+  getCompanyDirectoryRefreshedAt,
+} from '../../../lib/client-service';
+import { formatDirectoryAge, isCompanyDirectoryFresh } from '../../../lib/company-directory-freshness';
 import { AccountSuspendedError } from '../../../lib/app-lock/account-status';
 import { useBizlinkColors, BIZLINK_FONTS, BIZLINK_ON_INK } from '../../../lib/theme';
 import { showToast } from '../../../lib/toast';
@@ -19,11 +28,14 @@ import { COMPANY_NAME_MAX_LENGTH } from '../../../lib/field-validation';
 import { useClientFlowRoutes } from '../../../lib/use-role-routes';
 import type { PsgcLocality } from '../../../lib/data/psgc-localities';
 
-// 'unknown' (offline, live check failed and nothing local matched) is
-// treated as available — same soft-warning UX as before T-005, since the
-// server unique constraint (once Migration 014 lands) is the final
-// authority at sync time (ADR-003).
-type DupState = 'idle' | 'checking' | 'duplicate' | 'available';
+// When the live server check comes back 'unknown' (offline / timeout) the
+// result depends on how fresh this phone's offline client list is:
+//   'unverified'   — list refreshed within 24h: allowed, with a warning.
+//   'unverifiable' — list stale or never pulled: blocked until the server can
+//                    be reached. Allowing this is how duplicates used to slip
+//                    through and then get rejected at sync.
+// createClient() enforces the same rule at write time.
+type DupState = 'idle' | 'checking' | 'duplicate' | 'available' | 'unverified' | 'unverifiable';
 
 /**
  * Two-phase client creation (F-001, Wireframe a-createclient): company name
@@ -42,6 +54,9 @@ export default function CreateClientScreen() {
   const [companyName, setCompanyName] = useState('');
   const [selectedLocality, setSelectedLocality] = useState<PsgcLocality | null>(null);
   const [dupState, setDupState] = useState<DupState>('idle');
+  const [directoryRefreshedAt, setDirectoryRefreshedAt] = useState<string | null>(null);
+  const [recheckNonce, setRecheckNonce] = useState(0);
+  const [similarNames, setSimilarNames] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
 
   // Debounced duplicate check (T-005, sped up B-020): the button gates on a
@@ -68,17 +83,49 @@ export default function CreateClientScreen() {
         return;
       }
       setDupState('available');
-      // Background-only from here — never re-blocks the button; only
-      // downgrades to 'duplicate' if the live check lands before submit.
-      checkCompanyNameDuplicate(name, cityValue).then((result) => {
-        if (!cancelled && result === 'duplicate') setDupState('duplicate');
-      });
+      // Background-only from here: downgrades to 'duplicate' if the server
+      // knows the name, or to 'unverified'/'unverifiable' if it couldn't be
+      // reached (see DupState above).
+      checkCompanyNameDuplicate(name, cityValue)
+        .then(async (result) => {
+          if (cancelled) return;
+          if (result === 'duplicate') {
+            setDupState('duplicate');
+            return;
+          }
+          if (result !== 'unknown') return;
+          const refreshedAt = await getCompanyDirectoryRefreshedAt();
+          if (cancelled) return;
+          setDirectoryRefreshedAt(refreshedAt);
+          setDupState(isCompanyDirectoryFresh(refreshedAt) ? 'unverified' : 'unverifiable');
+        })
+        .catch(() => {});
     }, 400);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [companyName, selectedLocality]);
+  }, [companyName, selectedLocality, recheckNonce]);
+
+  // "Did you mean…?" hint: existing clients sharing a distinctive word with
+  // the typed name, in any city. Advisory only; runs as soon as a name is
+  // typed so the agent sees it before even picking the city.
+  useEffect(() => {
+    const name = companyName.trim();
+    if (!name) return; // render ignores stale results while the name is empty
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      checkSimilarCompanyWarnings(name, null)
+        .then((warnings) => {
+          if (!cancelled) setSimilarNames(warnings.similarNames);
+        })
+        .catch(() => {});
+    }, 400);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [companyName]);
 
   async function handleCreate(): Promise<void> {
     if (!profileId) {
@@ -103,6 +150,9 @@ export default function CreateClientScreen() {
       } else if (err instanceof DuplicateCompanyNameError) {
         setDupState('duplicate');
         Alert.alert('Duplicate', err.message);
+      } else if (err instanceof DuplicateCheckUnavailableError) {
+        setDupState('unverifiable');
+        Alert.alert("Can't check for duplicates", err.message);
       } else {
         Alert.alert('Error', (err as Error).message);
       }
@@ -111,7 +161,7 @@ export default function CreateClientScreen() {
     }
   }
 
-  const canCreate = dupState === 'available' && selectedLocality !== null && !saving;
+  const canCreate = (dupState === 'available' || dupState === 'unverified') && selectedLocality !== null && !saving;
 
   return (
     <YStack flex={1} backgroundColor={BIZLINK_COLORS.canvas} paddingTop={insets.top}>
@@ -136,31 +186,12 @@ export default function CreateClientScreen() {
           placeholder="e.g. Oracle Petroleum"
           maxLength={COMPANY_NAME_MAX_LENGTH}
           hint={
-            dupState === 'duplicate' ? (
-              <Text
-                fontSize={11.5}
-                fontFamily={BIZLINK_FONTS.semibold}
-                backgroundColor={BIZLINK_COLORS.tintB}
-                color={BIZLINK_COLORS.red}
-                borderRadius={14}
-                paddingHorizontal={13}
-                paddingVertical={9}
-              >
-                A client with this name already exists in this city — duplicates aren't allowed.
-              </Text>
-            ) : dupState === 'available' ? (
-              <Text
-                fontSize={11.5}
-                fontFamily={BIZLINK_FONTS.semibold}
-                backgroundColor={BIZLINK_COLORS.tintA}
-                color={BIZLINK_COLORS.ink}
-                borderRadius={14}
-                paddingHorizontal={13}
-                paddingVertical={9}
-              >
-                ✓ This name is available.
-              </Text>
-            ) : null
+            <DuplicateHints
+              dupState={dupState}
+              directoryRefreshedAt={directoryRefreshedAt}
+              similarNames={companyName.trim() ? similarNames : []}
+              onRecheck={() => setRecheckNonce((n) => n + 1)}
+            />
           }
         />
 
@@ -196,6 +227,71 @@ export default function CreateClientScreen() {
           Gagana kahit OFFLINE — sa sync queue mapupunta.
         </Text>
       </KeyboardAwareScrollView>
+    </YStack>
+  );
+}
+
+function HintPill({ tone, children }: { tone: 'ok' | 'warn' | 'error'; children: ReactNode }) {
+  const BIZLINK_COLORS = useBizlinkColors();
+  const background = tone === 'ok' ? BIZLINK_COLORS.tintA : tone === 'warn' ? BIZLINK_COLORS.soft : BIZLINK_COLORS.tintB;
+  const color = tone === 'ok' ? BIZLINK_COLORS.ink : tone === 'warn' ? BIZLINK_COLORS.orange : BIZLINK_COLORS.red;
+  return (
+    <Text
+      fontSize={11.5}
+      fontFamily={BIZLINK_FONTS.semibold}
+      backgroundColor={background}
+      color={color}
+      borderRadius={14}
+      paddingHorizontal={13}
+      paddingVertical={9}
+    >
+      {children}
+    </Text>
+  );
+}
+
+interface DuplicateHintsProps {
+  dupState: DupState;
+  directoryRefreshedAt: string | null;
+  similarNames: string[];
+  onRecheck: () => void;
+}
+
+function DuplicateHints({ dupState, directoryRefreshedAt, similarNames, onRecheck }: DuplicateHintsProps) {
+  const BIZLINK_COLORS = useBizlinkColors();
+  const age = formatDirectoryAge(directoryRefreshedAt);
+  const showSimilar = similarNames.length > 0 && dupState !== 'duplicate';
+  if (dupState === 'idle' || dupState === 'checking') {
+    if (!showSimilar) return null;
+  }
+  return (
+    <YStack gap="$1.5">
+      {dupState === 'duplicate' ? (
+        <HintPill tone="error">A client with this name already exists in this city — duplicates aren&apos;t allowed.</HintPill>
+      ) : dupState === 'available' ? (
+        <HintPill tone="ok">✓ This name is available.</HintPill>
+      ) : dupState === 'unverified' ? (
+        <HintPill tone="warn">
+          Couldn&apos;t reach the server — checked against this phone&apos;s client list (updated {age}) only.
+        </HintPill>
+      ) : dupState === 'unverifiable' ? (
+        <YStack gap="$1">
+          <HintPill tone="error">
+            Can&apos;t check for duplicates: the server can&apos;t be reached and this phone&apos;s client list is{' '}
+            {directoryRefreshedAt ? `from ${age}` : 'not downloaded yet'}. Connect to the internet first.
+          </HintPill>
+          <Pressable onPress={onRecheck} hitSlop={8} accessibilityRole="button">
+            <Text fontSize={12} fontFamily={BIZLINK_FONTS.semibold} color={BIZLINK_COLORS.brand} paddingHorizontal={4}>
+              Check again
+            </Text>
+          </Pressable>
+        </YStack>
+      ) : null}
+      {showSimilar ? (
+        <HintPill tone="warn">
+          Similar existing clients: {similarNames.join(', ')}. Make sure this isn&apos;t one of them.
+        </HintPill>
+      ) : null}
     </YStack>
   );
 }

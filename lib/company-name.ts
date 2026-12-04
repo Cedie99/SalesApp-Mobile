@@ -32,3 +32,24 @@ if (process.env.NODE_ENV !== 'production') {
     );
   }
 }
+
+// Words that appear in so many company names that sharing one says nothing
+// about whether two names are the same business ("Santos Trading" vs
+// "Reyes Trading"). Used by the advisory similar-name hint only.
+const COMMON_COMPANY_WORDS = new Set([
+  'the', 'and', 'inc', 'ltd', 'co', 'corp', 'corporation', 'incorporated', 'company',
+  'trading', 'enterprise', 'enterprises', 'group', 'international', 'philippines',
+  'industries', 'store', 'stores', 'hardware', 'marketing', 'merchandising',
+  'services', 'supply', 'supplies', 'sales', 'center', 'centre', 'general',
+]);
+const COMPANY_WORD_MIN_LENGTH = 3;
+
+/**
+ * Distinctive words of a RAW company name, for the similar-name hint. Must
+ * split the raw name: `normalizeCompanyName()` removes every separator
+ * (Migration 099), so "abctrading" has no word boundaries left to split on.
+ */
+export function companyNameWords(raw: string): string[] {
+  const words = raw.toLowerCase().split(/[^a-z0-9]+/);
+  return [...new Set(words.filter((w) => w.length >= COMPANY_WORD_MIN_LENGTH && !COMMON_COMPANY_WORDS.has(w)))];
+}

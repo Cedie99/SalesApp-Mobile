@@ -12,6 +12,7 @@ import {
   type ClassifiedError,
 } from './outbox-status';
 import { reportSyncProgressStep } from './sync-progress';
+import { companyNameFromPayload, notifyClientDuplicateRejected } from './client-duplicate-events';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import type { OutboxRow } from './outbox-row';
 
@@ -159,6 +160,13 @@ async function handleRowFailure(
     await enqueueAuditForRow(db, row, 'conflict', classified, agentId);
     result.conflicted++;
     reportSyncProgressStep();
+    // A new client hitting a unique violation means the server already has
+    // this company in this city (clients upsert on `id`, so it can't be a PK
+    // clash). Tell the agent now — conflicts are never retried, so this fires
+    // once per rejected client.
+    if (row.table_name === 'clients' && row.operation === 'insert') {
+      notifyClientDuplicateRejected({ clientId: row.record_id, companyName: companyNameFromPayload(row.payload) });
+    }
     return;
   }
   if (classified.kind === 'transient') {

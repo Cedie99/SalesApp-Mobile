@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState } from 'react-native';
+import { Alert, AppState } from 'react-native';
+import { router } from 'expo-router';
 import NetInfo from '@react-native-community/netinfo';
 import { getOutboxCounts, runSync, type OutboxCounts } from './sync-engine';
 import { createAdaptiveForegroundScheduler } from './sync/adaptive-foreground-scheduler';
 import { formatReconnectToastMessage, shouldShowReconnectToast } from './sync/reconnect-toast';
 import { showToast } from './toast';
+import { subscribeClientDuplicateRejected } from './sync/client-duplicate-events';
 import type { ConnectivityState } from './sync/connectivity';
 import type { AppStateStatus } from 'react-native';
 import type { UserRole } from '../types';
@@ -98,6 +100,31 @@ export function useSync(agentId: string | null, teamId?: string | null, role?: U
   useEffect(() => {
     refreshPendingCount();
   }, [refreshPendingCount]);
+
+  // A new client the server rejected as a duplicate used to sit silently on
+  // the phone. Tell the agent right away and offer the fix (Sync Record
+  // screen → ClientDuplicateConflictCard). The record id is the Sync History
+  // group key (`clients:<id>`, see lib/sync-history.ts groupSyncHistoryEntries).
+  useEffect(() => {
+    if (!agentId) return undefined;
+    return subscribeClientDuplicateRejected(({ clientId, companyName }) => {
+      Alert.alert(
+        'Client not uploaded',
+        `"${companyName}" already exists in this city, so the server didn't accept it. It's only saved on this phone — rename it or discard your copy.`,
+        [
+          { text: 'Later', style: 'cancel' },
+          {
+            text: 'Fix now',
+            onPress: () =>
+              router.push({
+                pathname: role === 'sales_manager' ? '/(manager)/more/sync-record/[id]' : '/(tabs)/more/sync-record/[id]',
+                params: { id: `clients:${clientId}` },
+              }),
+          },
+        ]
+      );
+    });
+  }, [agentId, role]);
 
   useAdaptiveSyncScheduler(agentId, sync);
 

@@ -1,12 +1,13 @@
 import { useCallback, useState } from 'react';
 import { ScrollView } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useFocusEffect, useLocalSearchParams } from 'expo-router';
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { Spinner, Text, YStack } from 'tamagui';
 import { useBizlinkColors, BIZLINK_FONTS } from '../../../../lib/theme';
 import { getSyncHistory, type SyncHistoryEntry } from '../../../../lib/sync-history';
 import { BizTopBar } from '../../../../components/bizlink/BizTopBar';
 import { SyncRecordDetail } from '../../../../components/sync/SyncRecordDetail';
+import { ClientDuplicateConflictCard, isClientDuplicateConflict } from '../../../../components/sync/ClientDuplicateConflictCard';
 
 /**
  * Manager counterpart of `app/(tabs)/more/sync-record/[id].tsx`. Wireframe
@@ -65,6 +66,9 @@ export default function ManagerSyncRecordDetailScreen() {
           showFullFields={false}
           noticeText="These are only this manager device's records — not a team-wide audit log."
         />
+        {isClientDuplicateConflict(entry) ? (
+          <ClientDuplicateConflictCard entry={entry} onResolved={() => (router.canGoBack() ? router.back() : load())} />
+        ) : null}
       </ScrollView>
     </YStack>
   );

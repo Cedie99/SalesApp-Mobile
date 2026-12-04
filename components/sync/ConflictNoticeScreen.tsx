@@ -28,19 +28,12 @@ export interface ConflictNoticeScreenProps {
   recordLabel: string;
   /** Local-vs-server field comparison rows — only meaningful for the `conflict` variant. */
   compareFields?: ConflictCompareField[];
-  /**
-   * TODO: not yet wired to a real mutation — `lib/sync-engine.ts` has no
-   * rename/re-queue action today (only `retryFailedOutboxRow` for the
-   * `failed` path exists). Wire this to the real conflict-resolution
-   * mutation when it lands; this component only owns the UI/props shape.
-   */
+  /** Client duplicates: `renameConflictedClient()` (lib/client-conflict-resolution.ts), wired by ClientDuplicateConflictCard. */
   onRename: (newCompanyName: string) => void;
-  /**
-   * TODO: not yet wired to a real mutation — same gap as onRename above.
-   * Per ADR-018 §6, this should discard the local duplicate and adopt the
-   * server record once the real mutation exists.
-   */
+  /** Client duplicates: `discardConflictedClient()` — drops this phone's copy in favour of the existing server client (ADR-018 §6). */
   onUseServerVersion: () => void;
+  /** Disables the action buttons while the caller's mutation runs. */
+  busy?: boolean;
   /** Wired to the real `retryFailedOutboxRow()` (lib/sync-engine.ts) by the caller — this component just awaits it. */
   onRetry?: () => Promise<void>;
   onClose: () => void;
@@ -55,6 +48,7 @@ export function ConflictNoticeScreen({
   onUseServerVersion,
   onRetry,
   onClose,
+  busy = false,
 }: ConflictNoticeScreenProps) {
   const insets = useSafeAreaInsets();
   const [showCompare, setShowCompare] = useState(false);
@@ -65,7 +59,7 @@ export function ConflictNoticeScreen({
 
   const isConflict = variant === 'conflict';
   const bannerText = isConflict
-    ? 'Another agent already created a client with this company name. Choose what to do.'
+    ? "A client with this company name already exists in this city, so the server didn't accept this one. Rename yours if it's a different business or branch, or discard your copy and use the existing client."
     : "This record couldn't be uploaded after 10 tries. It needs a manual retry.";
 
   async function handleRetry(): Promise<void> {
@@ -130,7 +124,7 @@ export function ConflictNoticeScreen({
               </Text>
             </View>
 
-            {isConflict ? (
+            {isConflict && compareFields.length > 0 ? (
               <Pressable
                 onPress={() => setShowCompare((prev) => !prev)}
                 style={{
@@ -180,7 +174,9 @@ export function ConflictNoticeScreen({
               <>
                 <Pressable
                   onPress={() => setShowRenameInput(true)}
+                  disabled={busy}
                   style={{
+                    opacity: busy ? 0.6 : 1,
                     flex: 1,
                     height: 52,
                     borderRadius: 999,
@@ -195,7 +191,9 @@ export function ConflictNoticeScreen({
                 </Pressable>
                 <Pressable
                   onPress={onUseServerVersion}
+                  disabled={busy}
                   style={{
+                    opacity: busy ? 0.6 : 1,
                     flex: 1,
                     height: 52,
                     borderRadius: 999,
@@ -205,7 +203,7 @@ export function ConflictNoticeScreen({
                   }}
                 >
                   <Text fontSize={15} fontFamily={BIZLINK_FONTS.semibold} color={BIZLINK_COLORS.card}>
-                    Gamitin ang server version
+                    Discard my copy
                   </Text>
                 </Pressable>
               </>
@@ -233,7 +231,7 @@ export function ConflictNoticeScreen({
           {isConflict && showRenameInput ? (
             <YStack backgroundColor={BIZLINK_COLORS.card} borderRadius={24} padding={18} marginTop={14}>
               <Text fontSize={11} fontFamily={BIZLINK_FONTS.medium} color={BIZLINK_COLORS.muted} marginBottom={6}>
-                Bagong company name
+                New company name (e.g. add the branch or street)
               </Text>
               <View
                 borderWidth={1}
@@ -244,11 +242,13 @@ export function ConflictNoticeScreen({
                 justifyContent="center"
                 backgroundColor={BIZLINK_COLORS.canvas}
               >
-                <RenameTextInput value={renameValue} onChangeText={setRenameValue} placeholder={`${recordLabel} (2)`} maxLength={COMPANY_NAME_MAX_LENGTH} />
+                <RenameTextInput value={renameValue} onChangeText={setRenameValue} placeholder={`${recordLabel} – Branch`} maxLength={COMPANY_NAME_MAX_LENGTH} />
               </View>
               <Pressable
                 onPress={handleConfirmRename}
+                disabled={busy}
                 style={{
+                  opacity: busy ? 0.6 : 1,
                   marginTop: 10,
                   height: 52,
                   borderRadius: 999,
@@ -258,7 +258,7 @@ export function ConflictNoticeScreen({
                 }}
               >
                 <Text fontSize={15} fontFamily={BIZLINK_FONTS.semibold} color={BIZLINK_COLORS.card}>
-                  Save the new name
+                  {busy ? 'Saving…' : 'Save the new name'}
                 </Text>
               </Pressable>
             </YStack>
