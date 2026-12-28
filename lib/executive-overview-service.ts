@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { fetchAllPages } from './fetch-all-pages';
 import {
   buildTeamAgents,
   initialsOf,
@@ -60,25 +61,24 @@ async function fetchAllProfiles(): Promise<ProfileRow[]> {
 }
 
 async function fetchAllClientsAndMeetings(): Promise<{ clients: ClientRow[]; meetings: MeetingRow[] }> {
-  const [{ data: clientRows, error: clientError }, { data: meetingRows, error: meetingError }] = await Promise.all([
-    supabase
+  const [clients, meetings] = await Promise.all([
+    fetchAllPages<ClientRow>((from, to) => supabase
       .from('clients')
       .select(
         'id, company_name, contact_person, contact_number, office_address, customer_type, sales_channel, status, assigned_agent_id, details_deadline_at, created_at'
-      ),
-    supabase
+      )
+      .order('id')
+      .range(from, to)),
+    fetchAllPages<MeetingRow>((from, to) => supabase
       .from('meetings')
       .select(
         'id, client_id, agent_id, meeting_type, location_type, location_name, gps_lat, gps_lng, agenda, remarks, outcome, contact_person, contact_position, meeting_date, start_captured_at, end_captured_at, created_at'
-      ),
+      )
+      .order('id')
+      .range(from, to)),
   ]);
-  if (clientError) throw clientError;
-  if (meetingError) throw meetingError;
 
-  return {
-    clients: (clientRows ?? []) as ClientRow[],
-    meetings: (meetingRows ?? []) as MeetingRow[],
-  };
+  return { clients, meetings };
 }
 
 /** `managerProfiles[].team_id` → `profiles.id`, used to null-safely derive `ExecAgent.managerId`/`ExecClient.managerId`. */

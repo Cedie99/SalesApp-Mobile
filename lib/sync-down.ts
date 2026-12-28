@@ -7,6 +7,20 @@ import { syncAgendaPolicyAndCycles } from './sync/policy-sync-down';
 import { syncCutoffQuotaSnapshots } from './sync/cutoff-sync-down';
 import { syncPaymentLedgerDown } from './sync/payment-ledger-sync-down';
 import { pruneCollectionVisitsNotInPull } from './sync/collection-visit-scope';
+import { SUPABASE_PAGE_SIZE, fetchAllPages } from './fetch-all-pages';
+import { removeLostOrDeletedClient } from './sync/entity-appliers';
+import {
+  findRemovableClients,
+  isMirrorDue,
+  listSyncedClientIds,
+  markMirrorRefreshed,
+  pullIncremental,
+  type ChangedSince,
+  type IncrementalTable,
+  type PullResult,
+  type PullSource,
+  type RemoteRow,
+} from './sync/incremental-pull';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import type { UserRole } from '../types';
 
@@ -17,6 +31,11 @@ import type { UserRole } from '../types';
 // the actual upsert SQL lives in lib/sync/entity-appliers.ts, unchanged.
 
 const SYNC_TIMEOUT_MS = 15000;
+
+// The company directory is every client in the company, only used for the
+// offline duplicate check (the online check asks the server directly).
+const COMPANY_DIRECTORY_REFRESH_MS = 20 * 60 * 1000;
+const DIRECTORY_BATCH_SIZE = 200;
 
 // Registry configs carry `remoteTable` as a plain string (so future entities
 // are a config addition, not a type-union edit) — `.from()` needs a literal
@@ -98,6 +117,82 @@ async function pullEntity(db: SQLiteDatabase, agentId: string, tableName: Entity
   return (data ?? []).map((row) => (row as { id?: string }).id).filter((id): id is string => !!id);
 }
 
+/** Supabase side of `pullIncremental()`: this agent's own rows in `table`. */
+function ownRowsSource(table: IncrementalTable, agentId: string): PullSource {
+  const ownerColumn = AGENT_SCOPED_COLUMN[table];
+  const sinceOperator = (since: ChangedSince) => (since.inclusive ? 'gte' : 'gt');
+  return {
+    async fetchPage(since, afterId) {
+      let query = supabase.from(table as RemoteTableName).select('*').eq(ownerColumn, agentId);
+      if (since) query = query.filter('updated_at', sinceOperator(since), since.at);
+      if (afterId) query = query.gt('id', afterId);
+      const { data, error } = await withTimeout(
+        Promise.resolve(query.order('id').limit(SUPABASE_PAGE_SIZE)),
+        SYNC_TIMEOUT_MS,
+        `sync-down ${table}`
+      );
+      if (error) throw new Error(error.message);
+      return (data ?? []) as unknown as RemoteRow[];
+    },
+    async count(since) {
+      let query = supabase
+        .from(table as RemoteTableName)
+        .select('*', { count: 'exact', head: true })
+        .eq(ownerColumn, agentId);
+      if (since) query = query.filter('updated_at', sinceOperator(since), since.at);
+      const { count, error } = await withTimeout(Promise.resolve(query), SYNC_TIMEOUT_MS, `sync-down ${table} count`);
+      if (error) throw new Error(error.message);
+      return count ?? -1;
+    },
+    async fetchByIds(ids) {
+      const { data, error } = await withTimeout(
+        Promise.resolve(supabase.from(table as RemoteTableName).select('*').eq(ownerColumn, agentId).in('id', ids)),
+        SYNC_TIMEOUT_MS,
+        `sync-down ${table} refetch`
+      );
+      if (error) throw new Error(error.message);
+      return (data ?? []) as unknown as RemoteRow[];
+    },
+  };
+}
+
+function pullOwnRows(db: SQLiteDatabase, agentId: string, table: IncrementalTable, now: string): Promise<PullResult> {
+  return pullIncremental(db, agentId, table, ownRowsSource(table, agentId), (row) =>
+    ENTITY_REGISTRY[table].applyRemoteRow(db, row, now, agentId)
+  );
+}
+
+/** Own clients, plus removal of ones that stopped being this agent's (checked on the daily full pull). */
+async function pullOwnClients(db: SQLiteDatabase, agentId: string, now: string): Promise<void> {
+  const syncedBefore = await listSyncedClientIds(db, agentId);
+  const result = await pullOwnRows(db, agentId, 'clients', now);
+  for (const client of await findRemovableClients(db, syncedBefore, result)) {
+    await removeLostOrDeletedClient(db, agentId, client.id, client.company_name);
+  }
+}
+
+async function refreshCompanyDirectory(db: SQLiteDatabase, agentId: string, now: string): Promise<void> {
+  if (!(await isMirrorDue(db, agentId, 'company_directory', COMPANY_DIRECTORY_REFRESH_MS))) return;
+  const companies = await fetchAllPages<{ id: string; company_name: string; city: string | null }>((from, to) =>
+    withTimeout(
+      Promise.resolve(supabase.rpc('get_company_directory').order('id').range(from, to)),
+      SYNC_TIMEOUT_MS,
+      'sync-down company names'
+    )
+  );
+  for (let i = 0; i < companies.length; i += DIRECTORY_BATCH_SIZE) {
+    await db.withTransactionAsync(async () => {
+      for (const { id, company_name: companyName, city } of companies.slice(i, i + DIRECTORY_BATCH_SIZE)) {
+        await db.runAsync(
+          'INSERT OR REPLACE INTO company_names_snapshot (client_id, company_name, normalized_name, city, synced_at) VALUES (?, ?, ?, ?, ?)',
+          [id, companyName, normalizeCompanyName(companyName), city, now]
+        );
+      }
+    });
+  }
+  await markMirrorRefreshed(db, agentId, 'company_directory');
+}
+
 /**
  * Pulls the agent's own clients/meetings, plus a read-only company-name
  * snapshot for the offline duplicate-name check (ADR-003/T-005). The
@@ -115,8 +210,8 @@ export async function syncDown(agentId: string, teamId?: string | null, role?: U
   const db = await getDb();
   const now = new Date().toISOString();
 
-  await pullEntity(db, agentId, 'clients');
-  await pullEntity(db, agentId, 'meetings');
+  await pullOwnClients(db, agentId, now);
+  await pullOwnRows(db, agentId, 'meetings', now);
   // ADR-030: best-effort, like pullTeamRoster below — Migration 019 (the
   // table + its RLS policy) may not be applied yet on a given environment,
   // and an unguarded throw here (pullEntity's query failure is NOT caught by
@@ -248,18 +343,11 @@ export async function syncDown(agentId: string, teamId?: string | null, role?: U
   // normalized_company_name, city), never full client rows, so this stays
   // strictly narrower than the old broad-read access it replaces. See
   // Migration-030-Report.md.
-  const { data: companyNames, error: namesError } = await withTimeout(
-    Promise.resolve(supabase.rpc('get_company_directory')),
-    SYNC_TIMEOUT_MS,
-    'sync-down company names'
-  );
-  if (namesError) throw new Error(namesError.message);
-  for (const row of companyNames ?? []) {
-    const { id, company_name: companyName, city } = row as { id: string; company_name: string; city: string | null };
-    await db.runAsync(
-      'INSERT OR REPLACE INTO company_names_snapshot (client_id, company_name, normalized_name, city, synced_at) VALUES (?, ?, ?, ?, ?)',
-      [id, companyName, normalizeCompanyName(companyName), city, now]
-    );
+  //
+  // Only for roles that can create clients. Post-write syncs don't pass a
+  // role, so they skip it too; the app-wide `useSync()` always has one.
+  if (role === 'sales_specialist' || role === 'rsr' || role === 'sales_manager') {
+    await refreshCompanyDirectory(db, agentId, now);
   }
 
   await pullTeamRoster(db, agentId, teamId, now);

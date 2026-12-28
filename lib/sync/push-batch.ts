@@ -4,6 +4,7 @@ import { enqueueSyncAuditRow, AUDIT_OUTBOX_TABLE_NAME, type AuditOutcome } from 
 import { getPushTarget, pushChunk, pushSingleRow, type PushTarget } from './remote-upsert';
 import {
   classifySyncError,
+  isSessionExpiredError,
   markOutboxRow,
   markOutboxSyncing,
   scheduleRetry,
@@ -12,6 +13,8 @@ import {
   type ClassifiedError,
 } from './outbox-status';
 import { reportSyncProgressStep } from './sync-progress';
+import { refreshSessionOnce } from './session-expiry';
+import { companyNameFromPayload, notifyClientDuplicateRejected } from './client-duplicate-events';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import type { OutboxRow } from './outbox-row';
 
@@ -159,6 +162,13 @@ async function handleRowFailure(
     await enqueueAuditForRow(db, row, 'conflict', classified, agentId);
     result.conflicted++;
     reportSyncProgressStep();
+    // A new client hitting a unique violation means the server already has
+    // this company in this city (clients upsert on `id`, so it can't be a PK
+    // clash). Tell the agent now — conflicts are never retried, so this fires
+    // once per rejected client.
+    if (row.table_name === 'clients' && row.operation === 'insert') {
+      notifyClientDuplicateRejected({ clientId: row.record_id, companyName: companyNameFromPayload(row.payload) });
+    }
     return;
   }
   if (classified.kind === 'transient') {
@@ -181,6 +191,27 @@ async function handleRowFailure(
   reportSyncProgressStep();
 }
 
+/**
+ * Pushes one row; returns null on success, else the classified failure. An
+ * expired token says nothing about the row, so on one the session is
+ * refreshed and the row tried once more straight away.
+ */
+async function pushRefreshingSession(row: OutboxRow, target: PushTarget): Promise<ClassifiedError | null> {
+  try {
+    await pushSingleRow(row, target);
+    return null;
+  } catch (err) {
+    const classified = classifySyncError(err);
+    if (!isSessionExpiredError(classified) || !(await refreshSessionOnce())) return classified;
+  }
+  try {
+    await pushSingleRow(row, target);
+    return null;
+  } catch (err) {
+    return classifySyncError(err);
+  }
+}
+
 async function pushAndClassifyRow(
   db: SQLiteDatabase,
   row: OutboxRow,
@@ -188,10 +219,17 @@ async function pushAndClassifyRow(
   result: OutboxSyncResult,
   agentId: string
 ): Promise<void> {
-  try {
-    await pushSingleRow(row, target);
-  } catch (err) {
-    await handleRowFailure(db, row, classifySyncError(err), result, agentId);
+  const failure = await pushRefreshingSession(row, target);
+  if (failure) {
+    // Still rejected for the token (the refresh failed — offline, or the user
+    // must sign in again): back to 'pending' WITHOUT spending one of the
+    // row's attempts, so a long-dead session can never exhaust
+    // MAX_OUTBOX_ATTEMPTS and dead-letter a good record.
+    if (isSessionExpiredError(failure)) {
+      await scheduleRetry(db, row.id, row.retry_count, failure);
+      return;
+    }
+    await handleRowFailure(db, row, failure, result, agentId);
     return;
   }
   // Remote upsert already succeeded — a failure here is local bookkeeping

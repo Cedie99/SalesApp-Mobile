@@ -43,7 +43,7 @@ import type {
  * NULL` keeps it a one-time stamp: a client that is lost, claimed by someone
  * else, and lost again must not have its historical name rewritten.
  */
-async function removeLostOrDeletedClient(
+export async function removeLostOrDeletedClient(
   db: SQLiteDatabase,
   agentId: string,
   id: string,

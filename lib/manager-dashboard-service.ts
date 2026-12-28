@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { fetchAllPages } from './fetch-all-pages';
 import { fromRemoteOutcome } from './remote-meeting-mapping';
 import { buildTeamAgents, initialsOf } from './team-remote-mappers';
 import { DEFAULT_MANAGER_SCOPE, partitionByScope, type ManagerScope } from './manager-scope';
@@ -102,14 +103,25 @@ export async function fetchManagerDashboard(
   // inconsistent across screens.
   const queryAgentIds = Array.from(new Set([...agentIds, managerProfileId]));
 
-  const [{ data: clientRows }, { data: meetingRows }] = queryAgentIds.length
-    ? await Promise.all([
-        supabase.from('clients').select('id, company_name, customer_type, assigned_agent_id').in('assigned_agent_id', queryAgentIds),
-        supabase.from('meetings').select('id, client_id, agent_id, outcome, meeting_date').in('agent_id', queryAgentIds),
-      ])
-    : [{ data: [] }, { data: [] }];
-  const allClients = (clientRows ?? []) as ClientRow[];
-  const allMeetings = (meetingRows ?? []) as MeetingRow[];
+  // `queryAgentIds` always holds at least the manager.
+  const [allClients, allMeetings] = await Promise.all([
+    fetchAllPages<ClientRow>((from, to) =>
+      supabase
+        .from('clients')
+        .select('id, company_name, customer_type, assigned_agent_id')
+        .in('assigned_agent_id', queryAgentIds)
+        .order('id')
+        .range(from, to)
+    ),
+    fetchAllPages<MeetingRow>((from, to) =>
+      supabase
+        .from('meetings')
+        .select('id, client_id, agent_id, outcome, meeting_date')
+        .in('agent_id', queryAgentIds)
+        .order('id')
+        .range(from, to)
+    ),
+  ]);
   const scopedClients = partitionByScope(allClients, (c) => c.assigned_agent_id, managerProfileId, scope);
   const scopedMeetings = partitionByScope(allMeetings, (m) => m.agent_id, managerProfileId, scope);
 

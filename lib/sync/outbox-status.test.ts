@@ -12,6 +12,7 @@ vi.mock('./entity-registry', () => ({ isEntityTableName: () => false }));
 import {
   classifySyncError,
   isNonRetryableClientEditRequestFailure,
+  isSessionExpiredError,
   RATE_LIMIT_STATUS_CODE,
   UNIQUE_VIOLATION_CODE,
   RLS_PERMISSION_DENIED_CODE,
@@ -56,6 +57,32 @@ describe('classifySyncError', () => {
   it('still classifies an RLS-denied code as authentication, taking priority over a coincidental 429 status', () => {
     const result = classifySyncError({ code: RLS_PERMISSION_DENIED_CODE, message: 'permission denied', status: RATE_LIMIT_STATUS_CODE });
     expect(result.failureClass).toBe('authentication');
+  });
+
+  // 2026-12-04/05 incident: "JWT expired" used to classify as permanent, so a
+  // good client was dead-lettered on its first attempt and every meeting at it
+  // stayed on the phone for good.
+  it.each([
+    [{ code: 'PGRST303', message: 'JWT expired' }],
+    [{ code: 'PGRST301', message: 'invalid JWT' }],
+    [{ message: 'jwt expired' }],
+    [{ message: '"exp" claim timestamp check failed', status: 400 }],
+  ])('classifies an expired-session error %j as transient authentication', (err) => {
+    const result = classifySyncError(err);
+    expect(result.failureClass).toBe('authentication');
+    expect(result.kind).toBe('transient');
+    expect(isSessionExpiredError(result)).toBe(true);
+  });
+
+  it('does not treat an RLS denial as an expired session', () => {
+    const result = classifySyncError({ code: RLS_PERMISSION_DENIED_CODE, message: 'permission denied' });
+    expect(isSessionExpiredError(result)).toBe(false);
+    expect(result.kind).toBe('permanent');
+  });
+
+  it('recognises the stored last_error text of a row an older build dead-lettered', () => {
+    expect(isSessionExpiredError({ message: 'PGRST303 JWT expired' })).toBe(true);
+    expect(isSessionExpiredError({ message: '23503 insert or update on table "meetings" violates foreign key constraint' })).toBe(false);
   });
 
   it('classifies an unrecognized error with no code/status/matching message as unknown', () => {

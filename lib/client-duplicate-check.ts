@@ -2,6 +2,7 @@ import { getDb } from './db';
 import { supabase } from './supabase';
 import { withTimeout } from './with-timeout';
 import { normalizeCompanyName } from './company-name';
+import { formatDirectoryAge, isCompanyDirectoryFresh } from './company-directory-freshness';
 
 // T-005: duplicate-name checking, split out of client-service.ts to stay
 // under the 300-line file limit (ADR-026 P2 item 8 pushed client-service.ts
@@ -16,6 +17,33 @@ export class DuplicateCompanyNameError extends Error {
     super(`A client named "${companyName}" already exists.`);
     this.name = 'DuplicateCompanyNameError';
   }
+}
+
+/**
+ * The live server check couldn't run (offline / timeout) AND this phone's
+ * offline company directory is too old (or was never pulled) to trust — so
+ * there's no reliable way to know the client doesn't already exist. Creating
+ * it anyway is how duplicates used to slip through: saved on the phone, then
+ * silently rejected by the server's unique index at sync.
+ */
+export class DuplicateCheckUnavailableError extends Error {
+  constructor(refreshedAt: string | null) {
+    super(
+      refreshedAt
+        ? `Couldn't reach the server to check for duplicates, and this phone's client list was last updated ${formatDirectoryAge(refreshedAt)}. Connect to the internet and try again.`
+        : "Couldn't reach the server to check for duplicates, and this phone hasn't downloaded the client list yet. Connect to the internet and try again."
+    );
+    this.name = 'DuplicateCheckUnavailableError';
+  }
+}
+
+/** When the offline company directory was last refreshed by sync-down (every row is re-stamped each pull), or null if never. */
+export async function getCompanyDirectoryRefreshedAt(): Promise<string | null> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ refreshed_at: string | null }>(
+    'SELECT MAX(synced_at) AS refreshed_at FROM company_names_snapshot'
+  );
+  return row?.refreshed_at ?? null;
 }
 
 /**
@@ -119,4 +147,25 @@ export async function checkCompanyNameDuplicate(
   if (local === 'duplicate') return 'duplicate';
 
   return liveDuplicateCheck(companyName, city, excludeClientId);
+}
+
+/**
+ * Write-time gate shared by `createClient()` and the sync-conflict Rename
+ * action. Throws `DuplicateCompanyNameError` on a confirmed duplicate, and
+ * `DuplicateCheckUnavailableError` when the live check couldn't run and the
+ * offline directory is stale. An 'unknown' live result with a FRESH directory
+ * is allowed: the local check already covered everything synced recently, and
+ * the server's unique index still backstops the rest at sync.
+ */
+export async function assertCompanyNameAvailable(
+  companyName: string,
+  city: string | null,
+  excludeClientId?: string
+): Promise<void> {
+  const result = await checkCompanyNameDuplicate(companyName, city, excludeClientId);
+  if (result === 'duplicate') throw new DuplicateCompanyNameError(companyName);
+  if (result === 'unknown') {
+    const refreshedAt = await getCompanyDirectoryRefreshedAt();
+    if (!isCompanyDirectoryFresh(refreshedAt)) throw new DuplicateCheckUnavailableError(refreshedAt);
+  }
 }

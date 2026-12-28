@@ -23,7 +23,7 @@ export const DATABASE_NAME = 'oracle-sales-app.db';
 // catch, so a PO confirmation vanished with no row and no error. Keep this
 // constant in lockstep with the highest `currentVersion = N` assignment in
 // runMigrations().
-const LATEST_SCHEMA_VERSION = 39;
+const LATEST_SCHEMA_VERSION = 40;
 
 const SELFIE_PROOF_COLUMNS: readonly (readonly [string, string])[] = [
   ['selfie_captured_at', 'TEXT'],
@@ -1924,6 +1924,32 @@ export async function migrateDbIfNeeded(db: SQLiteDatabase): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_cmh_client ON client_meeting_holders(client_id);
     `);
     currentVersion = 39;
+  }
+
+  // Changes-only sync (lib/sync/incremental-pull.ts). `sync_pull_state` is how
+  // far each pull has got; `sync_refetch` is rows to download again by id.
+  // Both start empty, so the first sync after this upgrade is a full one.
+  // NOTE: a future migration that starts mirroring a new server column on
+  // clients/meetings must also `DELETE FROM sync_pull_state`, or existing rows
+  // keep the old shape until the daily full pull.
+  if (currentVersion === 39) {
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS sync_pull_state (
+        agent_id TEXT NOT NULL,
+        table_name TEXT NOT NULL,
+        cursor TEXT NOT NULL,
+        cursor_set_at INTEGER NOT NULL,
+        settled INTEGER NOT NULL DEFAULT 0,
+        last_full_at INTEGER NOT NULL,
+        PRIMARY KEY (agent_id, table_name)
+      );
+      CREATE TABLE IF NOT EXISTS sync_refetch (
+        table_name TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        PRIMARY KEY (table_name, record_id)
+      );
+    `);
+    currentVersion = 40;
   }
 
   // Keep this unconditional as a final defensive check for databases that

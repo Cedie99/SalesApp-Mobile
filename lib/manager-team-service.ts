@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { fetchAllPages } from './fetch-all-pages';
 import {
   buildTeamAgents,
   clientStatusLabel,
@@ -70,29 +71,28 @@ async function fetchClientsAndMeetings(
   // Manager Meetings/Clients screens (neither of which re-sorts client-side)
   // that read as "the newest one didn't show up" when it had, just buried
   // mid-list. Newest-first matches what both screens' rows visually promise.
-  const [{ data: clientRows, error: clientError }, { data: meetingRows, error: meetingError }] = await Promise.all([
-    supabase
+  const [clients, meetings] = await Promise.all([
+    fetchAllPages<ClientRow>((from, to) => supabase
       .from('clients')
       .select(
         'id, company_name, contact_person, contact_number, office_address, customer_type, sales_channel, status, assigned_agent_id, details_deadline_at, created_at'
       )
       .in('assigned_agent_id', agentIds)
-      .order('created_at', { ascending: false }),
-    supabase
+      .order('created_at', { ascending: false })
+      .order('id')
+      .range(from, to)),
+    fetchAllPages<MeetingRow>((from, to) => supabase
       .from('meetings')
       .select(
         'id, client_id, agent_id, meeting_type, location_type, location_name, gps_lat, gps_lng, end_gps_lat, end_gps_lng, photo_url, start_photo_url, end_photo_url, agenda, remarks, outcome, contact_person, contact_position, meeting_date, start_captured_at, end_captured_at, created_at, client_status_at_meeting'
       )
       .in('agent_id', agentIds)
-      .order('meeting_date', { ascending: false }),
+      .order('meeting_date', { ascending: false })
+      .order('id')
+      .range(from, to)),
   ]);
-  if (clientError) throw clientError;
-  if (meetingError) throw meetingError;
 
-  return {
-    clients: (clientRows ?? []) as ClientRow[],
-    meetings: (meetingRows ?? []) as MeetingRow[],
-  };
+  return { clients, meetings };
 }
 
 // B-131 fix: a manager's own ACCEPTED meeting-context Tag-Along

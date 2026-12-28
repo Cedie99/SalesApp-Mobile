@@ -1,7 +1,10 @@
 import { supabase } from '../supabase';
 import { withTimeout } from '../with-timeout';
+import { fetchAllPages } from '../fetch-all-pages';
+import { isMirrorDue, markMirrorRefreshed } from './incremental-pull';
 import { withTransactionRetry } from './with-transaction-retry';
 import type { SQLiteDatabase } from 'expo-sqlite';
+import type { Database } from '../../types/database';
 
 // ADR-045 (Batch 3, SQLite v14): read-only sync-down for the four new
 // server-authoritative mirrors. Split out of lib/sync-down.ts (same reason
@@ -12,6 +15,10 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 // cycles, so there is no push side at all.
 
 const SYNC_TIMEOUT_MS = 15000;
+
+// One cycle per client, rebuilt wholesale, and no screen reads the mirror yet:
+// not worth thousands of rows on every pass.
+const CLIENT_CYCLES_REFRESH_MS = 20 * 60 * 1000;
 
 /**
  * ADR-045: `agenda_policy_versions` — "Authenticated read" RLS
@@ -132,12 +139,14 @@ export async function pullAgendaStageRules(db: SQLiteDatabase, now: string): Pro
  */
 export async function pullClientCycles(db: SQLiteDatabase, agentId: string, now: string): Promise<void> {
   try {
-    const { data, error } = await withTimeout(
-      Promise.resolve(supabase.from('client_cycles').select('*').eq('owner_id', agentId)),
-      SYNC_TIMEOUT_MS,
-      'sync-down client cycles'
+    if (!(await isMirrorDue(db, agentId, 'client_cycles', CLIENT_CYCLES_REFRESH_MS))) return;
+    const data = await fetchAllPages<Database['public']['Tables']['client_cycles']['Row']>((from, to) =>
+      withTimeout(
+        Promise.resolve(supabase.from('client_cycles').select('*').eq('owner_id', agentId).order('id').range(from, to)),
+        SYNC_TIMEOUT_MS,
+        'sync-down client cycles'
+      )
     );
-    if (error) throw new Error(error.message);
 
     // Wholesale rebuild: a cycle can close/reassign away from this agent
     // between syncs, and a stale "still open" row left behind would corrupt
@@ -147,7 +156,7 @@ export async function pullClientCycles(db: SQLiteDatabase, agentId: string, now:
     // whatever was already synced untouched.
     await withTransactionRetry(db, async () => {
       await db.runAsync('DELETE FROM client_cycles_snapshot WHERE owner_id = ?', [agentId]);
-      for (const row of data ?? []) {
+      for (const row of data) {
         await db.runAsync(
           `INSERT INTO client_cycles_snapshot
             (id, client_id, owner_id, started_at, ended_at, end_reason, lost_at, reassignable_at,
@@ -171,6 +180,7 @@ export async function pullClientCycles(db: SQLiteDatabase, agentId: string, now:
         );
       }
     });
+    await markMirrorRefreshed(db, agentId, 'client_cycles');
   } catch (err) {
     console.error('[sync-down] client cycles pull failed:', err);
   }
