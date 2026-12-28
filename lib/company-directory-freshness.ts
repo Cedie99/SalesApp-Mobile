@@ -1,6 +1,6 @@
 // Pure helpers (no native imports, so they run under Vitest) for deciding
 // whether this phone's offline copy of the company directory
-// (`company_names_snapshot`, refreshed by every online sync-down) is recent
+// (`company_names_snapshot`, refreshed about every 20 minutes online) is recent
 // enough to trust when the live server duplicate check can't be reached.
 
 /** Older than this, an offline duplicate check is too stale to allow creating a client. */

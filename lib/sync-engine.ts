@@ -7,6 +7,7 @@ import { resetLocalSyncStatusForRetry } from './sync/entity-registry';
 import { pruneSyncedOutboxRows, recoverStuckSyncingRows, type OutboxStatus } from './sync/outbox-status';
 import { setLastSyncAt } from './sync/last-sync';
 import { healStuckFieldRoleConflicts, pushDueOutboxRows, type OutboxRow, type OutboxSyncResult } from './sync/push-batch';
+import { requeueSessionExpiredFailures } from './sync/session-expiry';
 import { AUDIT_OUTBOX_TABLE_NAME } from './sync/audit-log';
 import {
   processPendingUploads,
@@ -187,6 +188,14 @@ async function runSyncOnce(agentId: string, teamId?: string | null, role?: UserR
       await healStuckFieldRoleConflicts(db, agentId);
     } catch (err) {
       console.error('healStuckFieldRoleConflicts failed', err);
+    }
+    // Rows an older build dead-lettered for "JWT expired" (wrongly treated as
+    // permanent) go back in the queue, which also unblocks the meetings
+    // waiting on those clients — see lib/sync/session-expiry.ts. Best-effort.
+    try {
+      await requeueSessionExpiredFailures(db);
+    } catch (err) {
+      console.error('requeueSessionExpiredFailures failed', err);
     }
     // ADR-026 P2 item 7: unlike the two recovery calls above (correctness-
     // critical — a real problem there should surface), a prune failure

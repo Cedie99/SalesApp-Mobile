@@ -7,17 +7,18 @@ import { Spinner, Text, XStack, YStack } from 'tamagui';
 import { useSession } from '../../../lib/session-store';
 import {
   checkCompanyNameDuplicate,
-  checkLocalDuplicate,
-  checkSimilarCompanyWarnings,
   createClient,
   DuplicateCheckUnavailableError,
   DuplicateCompanyNameError,
   getCompanyDirectoryRefreshedAt,
 } from '../../../lib/client-service';
+import { confirmationKey, type ClientMatches } from '../../../lib/client-match';
+import { findClientMatches } from '../../../lib/client-match-lookup';
 import { formatDirectoryAge, isCompanyDirectoryFresh } from '../../../lib/company-directory-freshness';
 import { AccountSuspendedError } from '../../../lib/app-lock/account-status';
 import { useBizlinkColors, BIZLINK_FONTS, BIZLINK_ON_INK } from '../../../lib/theme';
 import { showToast } from '../../../lib/toast';
+import { ClientExistsNotice, SimilarClientsNotice } from '../../../components/bizlink/ClientExistsNotice';
 import { BizTopBar } from '../../../components/bizlink/BizTopBar';
 import { BizField } from '../../../components/bizlink/BizField';
 import { BizCard } from '../../../components/bizlink/BizCard';
@@ -34,8 +35,11 @@ import type { PsgcLocality } from '../../../lib/data/psgc-localities';
 //   'unverifiable' — list stale or never pulled: blocked until the server can
 //                    be reached. Allowing this is how duplicates used to slip
 //                    through and then get rejected at sync.
-// createClient() enforces the same rule at write time.
-type DupState = 'idle' | 'checking' | 'duplicate' | 'available' | 'unverified' | 'unverifiable';
+// createClient() enforces the same rule at write time. 'verifying': nothing on
+// this phone matches and the server is still being asked; Create is allowed.
+type DupState = 'idle' | 'checking' | 'duplicate' | 'verifying' | 'available' | 'unverified' | 'unverifiable';
+
+const NO_MATCHES: ClientMatches = { exact: null, related: [] };
 
 /**
  * Two-phase client creation (F-001, Wireframe a-createclient): company name
@@ -56,76 +60,51 @@ export default function CreateClientScreen() {
   const [dupState, setDupState] = useState<DupState>('idle');
   const [directoryRefreshedAt, setDirectoryRefreshedAt] = useState<string | null>(null);
   const [recheckNonce, setRecheckNonce] = useState(0);
-  const [similarNames, setSimilarNames] = useState<string[]>([]);
+  const [matches, setMatches] = useState<ClientMatches>(NO_MATCHES);
+  const [confirmedKey, setConfirmedKey] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // Debounced duplicate check (T-005, sped up B-020): the button gates on a
-  // LOCAL-only check (SQLite rows + snapshot cache) — sub-millisecond, so it
-  // no longer waits on a live Supabase round-trip (up to 8s) before
-  // activating. The full check (local + live) still runs in the background
-  // right after, purely to surface an early "may duplicate na sa server"
-  // hint — it can arrive late without blocking anything, since createClient()
-  // re-runs the full check as the actual write-time safety gate anyway.
+  // Debounced duplicate check (T-005, B-020). Matches on this phone (its own
+  // clients + the downloaded company directory) are looked up as soon as a name
+  // is typed, before a city is picked, so the agent sees "already exists" as
+  // early as possible. The button gates on that local result only, so it never
+  // waits on the server round-trip (up to 8s); createClient() re-runs the full
+  // check as the actual write-time gate.
   useEffect(() => {
     const name = companyName.trim();
     const cityValue = selectedLocality?.name.trim() ?? '';
-    if (!name || !cityValue) {
-      setDupState('idle');
-      return;
-    }
-    setDupState('checking');
+    setDupState(name && cityValue ? 'checking' : 'idle');
+    if (!name) return; // render ignores stale matches while the name is empty
     let cancelled = false;
-    const timer = setTimeout(async () => {
-      const local = await checkLocalDuplicate(name, cityValue);
+    async function check(): Promise<void> {
+      const found = await findClientMatches(name, cityValue || null);
       if (cancelled) return;
-      if (local === 'duplicate') {
+      setMatches(found);
+      if (!cityValue) return;
+      if (found.exact) {
         setDupState('duplicate');
         return;
       }
-      setDupState('available');
-      // Background-only from here: downgrades to 'duplicate' if the server
-      // knows the name, or to 'unverified'/'unverifiable' if it couldn't be
-      // reached (see DupState above).
-      checkCompanyNameDuplicate(name, cityValue)
-        .then(async (result) => {
-          if (cancelled) return;
-          if (result === 'duplicate') {
-            setDupState('duplicate');
-            return;
-          }
-          if (result !== 'unknown') return;
-          const refreshedAt = await getCompanyDirectoryRefreshedAt();
-          if (cancelled) return;
-          setDirectoryRefreshedAt(refreshedAt);
-          setDupState(isCompanyDirectoryFresh(refreshedAt) ? 'unverified' : 'unverifiable');
-        })
-        .catch(() => {});
+      setDupState('verifying');
+      const result = await checkCompanyNameDuplicate(name, cityValue);
+      if (cancelled) return;
+      if (result !== 'unknown') {
+        setDupState(result);
+        return;
+      }
+      const refreshedAt = await getCompanyDirectoryRefreshedAt();
+      if (cancelled) return;
+      setDirectoryRefreshedAt(refreshedAt);
+      setDupState(isCompanyDirectoryFresh(refreshedAt) ? 'unverified' : 'unverifiable');
+    }
+    const timer = setTimeout(() => {
+      check().catch((err) => console.error('[create-client] duplicate check failed:', err));
     }, 400);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
   }, [companyName, selectedLocality, recheckNonce]);
-
-  // "Did you mean…?" hint: existing clients sharing a distinctive word with
-  // the typed name, in any city. Advisory only; runs as soon as a name is
-  // typed so the agent sees it before even picking the city.
-  useEffect(() => {
-    const name = companyName.trim();
-    if (!name) return; // render ignores stale results while the name is empty
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      checkSimilarCompanyWarnings(name, null)
-        .then((warnings) => {
-          if (!cancelled) setSimilarNames(warnings.similarNames);
-        })
-        .catch(() => {});
-    }, 400);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [companyName]);
 
   async function handleCreate(): Promise<void> {
     if (!profileId) {
@@ -149,7 +128,7 @@ export default function CreateClientScreen() {
         markSuspended();
       } else if (err instanceof DuplicateCompanyNameError) {
         setDupState('duplicate');
-        Alert.alert('Duplicate', err.message);
+        Alert.alert('This client already exists', `${companyName.trim()}, ${selectedLocality?.name.trim() ?? ''}\n\nYou can't create it again.`);
       } else if (err instanceof DuplicateCheckUnavailableError) {
         setDupState('unverifiable');
         Alert.alert("Can't check for duplicates", err.message);
@@ -161,7 +140,18 @@ export default function CreateClientScreen() {
     }
   }
 
-  const canCreate = (dupState === 'available' || dupState === 'unverified') && selectedLocality !== null && !saving;
+  const related = companyName.trim() ? matches.related : [];
+  const toConfirm = confirmationKey(companyName, related);
+  const confirmed = toConfirm !== null && toConfirm === confirmedKey;
+  const canCreate =
+    (dupState === 'verifying' || dupState === 'available' || dupState === 'unverified') &&
+    (toConfirm === null || confirmed) &&
+    selectedLocality !== null &&
+    !saving;
+
+  function viewClient(clientId: string): void {
+    router.push(routes.clientDetail(clientId));
+  }
 
   return (
     <YStack flex={1} backgroundColor={BIZLINK_COLORS.canvas} paddingTop={insets.top}>
@@ -186,12 +176,33 @@ export default function CreateClientScreen() {
           placeholder="e.g. Oracle Petroleum"
           maxLength={COMPANY_NAME_MAX_LENGTH}
           hint={
-            <DuplicateHints
-              dupState={dupState}
-              directoryRefreshedAt={directoryRefreshedAt}
-              similarNames={companyName.trim() ? similarNames : []}
-              onRecheck={() => setRecheckNonce((n) => n + 1)}
-            />
+            dupState === 'duplicate' ? (
+              <ClientExistsNotice
+                typedName={companyName}
+                typedCity={selectedLocality?.name ?? ''}
+                match={matches.exact}
+                profileId={profileId}
+                onView={viewClient}
+              />
+            ) : (
+              <YStack gap="$1.5">
+                {related.length > 0 ? (
+                  <SimilarClientsNotice
+                    related={related}
+                    needsConfirmation={toConfirm !== null}
+                    confirmed={confirmed}
+                    onConfirm={() => setConfirmedKey(toConfirm)}
+                    onView={viewClient}
+                  />
+                ) : null}
+                <DuplicateHints
+                  dupState={dupState}
+                  directoryRefreshedAt={directoryRefreshedAt}
+                  needsConfirmation={toConfirm !== null && !confirmed}
+                  onRecheck={() => setRecheckNonce((n) => n + 1)}
+                />
+              </YStack>
+            )
           }
         />
 
@@ -253,21 +264,20 @@ function HintPill({ tone, children }: { tone: 'ok' | 'warn' | 'error'; children:
 interface DuplicateHintsProps {
   dupState: DupState;
   directoryRefreshedAt: string | null;
-  similarNames: string[];
+  /** Don't say "available" while the agent still has to confirm a similar client. */
+  needsConfirmation: boolean;
   onRecheck: () => void;
 }
 
-function DuplicateHints({ dupState, directoryRefreshedAt, similarNames, onRecheck }: DuplicateHintsProps) {
+function DuplicateHints({ dupState, directoryRefreshedAt, needsConfirmation, onRecheck }: DuplicateHintsProps) {
   const BIZLINK_COLORS = useBizlinkColors();
   const age = formatDirectoryAge(directoryRefreshedAt);
-  const showSimilar = similarNames.length > 0 && dupState !== 'duplicate';
-  if (dupState === 'idle' || dupState === 'checking') {
-    if (!showSimilar) return null;
-  }
+  if (dupState === 'idle' || dupState === 'duplicate') return null;
+  if (needsConfirmation && dupState !== 'unverifiable') return null;
   return (
     <YStack gap="$1.5">
-      {dupState === 'duplicate' ? (
-        <HintPill tone="error">A client with this name already exists in this city — duplicates aren&apos;t allowed.</HintPill>
+      {dupState === 'checking' || dupState === 'verifying' ? (
+        <HintPill tone="warn">Checking if this client already exists…</HintPill>
       ) : dupState === 'available' ? (
         <HintPill tone="ok">✓ This name is available.</HintPill>
       ) : dupState === 'unverified' ? (
@@ -286,11 +296,6 @@ function DuplicateHints({ dupState, directoryRefreshedAt, similarNames, onRechec
             </Text>
           </Pressable>
         </YStack>
-      ) : null}
-      {showSimilar ? (
-        <HintPill tone="warn">
-          Similar existing clients: {similarNames.join(', ')}. Make sure this isn&apos;t one of them.
-        </HintPill>
       ) : null}
     </YStack>
   );

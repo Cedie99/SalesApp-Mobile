@@ -1,6 +1,7 @@
 import { File } from 'expo-file-system';
 import { uuidv4 } from '../uuid';
-import { classifySyncError, MAX_OUTBOX_ATTEMPTS } from './outbox-status';
+import { classifySyncError, isSessionExpiredError, MAX_OUTBOX_ATTEMPTS } from './outbox-status';
+import { refreshSessionOnce } from './session-expiry';
 import { markUploadRow, markUploadSynced, markUploadSyncing, scheduleUploadRetry } from './pending-upload-status';
 import { enqueueSyncAuditRow } from './audit-log';
 import { reportSyncProgressStep } from './sync-progress';
@@ -100,6 +101,14 @@ async function handleUploadFailure(
   row: PendingUploadRow,
   classified: ClassifiedError
 ): Promise<void> {
+  // An expired token is a session problem, not a photo problem: refresh it
+  // and re-queue WITHOUT spending one of the row's attempts, so a long-dead
+  // session can never dead-letter a good photo. Same rule as push-batch.ts.
+  if (isSessionExpiredError(classified)) {
+    await refreshSessionOnce();
+    await scheduleUploadRetry(db, row.id, row.retry_count, classified);
+    return;
+  }
   if (classified.kind === 'transient') {
     const nextRetryCount = row.retry_count + 1;
     if (nextRetryCount < MAX_OUTBOX_ATTEMPTS) {

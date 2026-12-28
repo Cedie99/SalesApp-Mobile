@@ -4,7 +4,7 @@ import type { ClientStatus } from '../types';
 
 // Batch 6 PR D: pure field-resolution logic for `updateClientInfo()`
 // (lib/client-service.ts), split out to stay under the 300-line file limit
-// — same reason/pattern as client-duplicate-check.ts, client-similarity.ts,
+// — same reason/pattern as client-duplicate-check.ts,
 // and office-pin-service.ts in that file. No I/O here, directly unit-testable.
 
 /**

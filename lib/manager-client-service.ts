@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { fetchAllPages } from './fetch-all-pages';
 import { withTimeout } from './with-timeout';
 import { isLikelyOnline } from './sync/connectivity';
 import { initialsOf } from './team-remote-mappers';
@@ -50,12 +51,15 @@ export async function fetchTeamReassignCandidates(
   if (profiles.length === 0) return [];
 
   const agentIds = profiles.map((p) => p.id);
-  const { data: clientRows, error: clientError } = await supabase
-    .from('clients')
-    .select('assigned_agent_id, status')
-    .in('assigned_agent_id', agentIds);
-  if (clientError) throw clientError;
-  const activeClients = (clientRows ?? []).filter((c) => c.status !== 'lost' && c.status !== 'deleted');
+  const clientRows = await fetchAllPages<{ assigned_agent_id: string; status: string }>((from, to) =>
+    supabase
+      .from('clients')
+      .select('assigned_agent_id, status')
+      .in('assigned_agent_id', agentIds)
+      .order('id')
+      .range(from, to)
+  );
+  const activeClients = clientRows.filter((c) => c.status !== 'lost' && c.status !== 'deleted');
 
   return profiles.map((p) => ({
     id: p.id,

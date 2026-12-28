@@ -3,6 +3,7 @@ import type { ClientStatus, MeetingOutcome } from '../types';
 import type { AgendaCatalogEntry } from './policies/agenda-policy';
 import { predictsProspectToInProgress } from './policies/local-lifecycle-prediction';
 import { getClientIdsWithPendingManagerTagAlong } from './tag-along-service';
+import { requestRefetch } from './sync/incremental-pull';
 
 // 2026-08-04 (Vince-approved ADR-006 exception): DB-touching caller for
 // `lib/policies/local-lifecycle-prediction.ts`'s pure decision. Split out of
@@ -69,4 +70,7 @@ export async function applyLocalLifecyclePrediction(
     `UPDATE clients SET status = 'in_progress', in_progress_at = ? WHERE id = ? AND status = 'prospect'`,
     [now, input.clientId]
   );
+  // Sync only downloads changed rows, so if the server disagrees with this
+  // guess (and changes nothing) the real status has to be asked for.
+  await requestRefetch(db, 'clients', input.clientId);
 }

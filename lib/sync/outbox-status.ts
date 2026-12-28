@@ -56,7 +56,25 @@ function extractMessage(err: unknown): string {
   return String(err);
 }
 
-const JWT_ERROR_PATTERN = /jwt expired|invalid jwt/i;
+// PostgREST says "JWT expired" (PGRST303) / "invalid JWT" (PGRST301); Storage
+// says `"exp" claim timestamp check failed`. All of them mean the access token
+// the request carried was stale — a session problem, never a record problem.
+const JWT_ERROR_PATTERN = /jwt expired|invalid jwt|"?exp"? claim timestamp check failed/i;
+const JWT_ERROR_CODES = new Set(['PGRST301', 'PGRST303']);
+
+/**
+ * True when a push failed only because the access token had expired.
+ *
+ * Such a row is perfectly good and must NOT be dead-lettered. Before this
+ * existed, "JWT expired" fell through to `kind: 'permanent'`, so the row was
+ * marked 'failed' on its first attempt and never retried — and because
+ * meetings wait on their client (entity-registry.ts dependencies), every
+ * meeting recorded at a newly created client stayed on the phone for good
+ * while the web admin never saw it (2026-12-04/05 incident).
+ */
+export function isSessionExpiredError(classified: Pick<ClassifiedError, 'code' | 'message'>): boolean {
+  return (classified.code !== undefined && JWT_ERROR_CODES.has(classified.code)) || JWT_ERROR_PATTERN.test(classified.message);
+}
 const DATA_EXCEPTION_CODE_PREFIXES = ['23', '22'];
 const SERVER_ERROR_PATTERN = /5\d\d/;
 const NETWORK_ERROR_PATTERN = /timed out|network|fetch failed|ECONNRESET|ETIMEDOUT/i;
@@ -99,7 +117,7 @@ export function isNonRetryableClientEditRequestFailure(classified: ClassifiedErr
 function classifyFailureClass(code: string | undefined, message: string, status: number | undefined): FailureClass {
   if (code === UNIQUE_VIOLATION_CODE) return 'conflict';
   if (code === RLS_PERMISSION_DENIED_CODE) return 'authentication';
-  if (JWT_ERROR_PATTERN.test(message)) return 'authentication';
+  if (isSessionExpiredError({ code, message })) return 'authentication';
   if (code !== undefined && DATA_EXCEPTION_CODE_PREFIXES.some((prefix) => code.startsWith(prefix))) {
     return 'validation';
   }
@@ -121,6 +139,11 @@ export function classifySyncError(err: unknown): ClassifiedError {
   const failureClass = classifyFailureClass(code, message, status);
 
   if (code === UNIQUE_VIOLATION_CODE) return { kind: 'conflict', failureClass, code, message };
+
+  // An expired access token is retryable once the session is refreshed — see
+  // isSessionExpiredError(). The push lanes refresh and re-queue such a row
+  // without spending one of its MAX_OUTBOX_ATTEMPTS (lib/sync/session-expiry.ts).
+  if (isSessionExpiredError({ code, message })) return { kind: 'transient', failureClass, code, message };
 
   // `kind`'s retry-decision logic is UNCHANGED from before failureClass
   // existed — deliberately kept as its own regex (plus the 429 status check)

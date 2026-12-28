@@ -14,7 +14,7 @@ export { hasOfficePin } from './policies/office-pin-policy';
 // visit evidence (`meetings.gps_lat`/`gps_lng`) and must never be treated as
 // the office pin except through the explicit Client Office auto-capture path
 // below. Split out of client-service.ts to stay under the 300-line file
-// limit — same reason client-duplicate-check.ts/client-similarity.ts were
+// limit — same reason client-duplicate-check.ts was
 // split out (see client-service.ts's own header comment); re-exported from
 // there for existing/future consumers.
 
